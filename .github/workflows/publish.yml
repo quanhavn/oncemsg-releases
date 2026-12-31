@@ -1,0 +1,162 @@
+# Sign a finished Windows or Linux build of OnceMsg for the in-app updater, add
+# it to its release and offer it to the installed apps:
+#   gh workflow run publish.yml -R quanhavn/oncemsg-releases \
+#     -f system=windows -f version=0.5.3 -f run_id=<build run> [-f dry_run=true]
+# The build comes from the app's own repository, as the branch builds/<run_id>,
+# with a token by which GitHub vouches for the run (verify-build.mjs).
+#
+# The updater key and a read-only deploy key for that repository are secrets of the
+# "release" environment, which only this repository's main branch may use. The
+# key is given to one step only, and no code from the app's repository runs in
+# that job. This repository is public, and so are the logs.
+name: Publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      system:
+        type: choice
+        options: [windows, linux]
+        required: true
+      version:
+        description: Version, such as 0.5.3. Its release has to exist
+        required: true
+      run_id:
+        description: Id of the green build run
+        required: true
+      dry_run:
+        description: Sign and check, but publish nothing
+        type: boolean
+        default: false
+
+permissions: {}
+
+# Two systems at once would overwrite each other's latest.json.
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  APP_REPO: quanhavn/once-msg
+  SYSTEM: ${{ inputs.system }}
+  VERSION: ${{ inputs.version }}
+  RUN_ID: ${{ inputs.run_id }}
+
+jobs:
+  sign:
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - run: node --test verify-build.test.mjs
+      - name: Check the inputs
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::not a version: $VERSION"; exit 1; }
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::not a run id: $RUN_ID"; exit 1; }
+      - name: Fetch the build
+        env:
+          DEPLOY_KEY: ${{ secrets.ONCE_MSG_DEPLOY_KEY }}
+        run: |
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key")
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/known_hosts"
+          git clone -q --depth 1 --single-branch -b "builds/$RUN_ID" "git@github.com:$APP_REPO.git" build
+          rm "$RUNNER_TEMP/key"
+      - name: Check that it comes from that run, on main or the version's tag
+        run: node verify-build.mjs build "$APP_REPO" "$SYSTEM.yml" "$RUN_ID" "$VERSION"
+      - name: Put the packages together
+        run: |
+          case "$SYSTEM" in
+            windows) names=("OnceMsg_${VERSION}_x64-setup.exe") ;;
+            linux) names=("OnceMsg_${VERSION}_amd64.deb" "OnceMsg_${VERSION}_amd64.AppImage") ;;
+          esac
+          mkdir packages
+          for n in "${names[@]}"; do
+            cat "build/$n.part"?? > "packages/$n"
+            (cd packages && grep -F "  $n" ../build/SHA256SUMS | sha256sum -c --strict -)
+          done
+      - name: Sign them for the updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          [ -n "$TAURI_SIGNING_PRIVATE_KEY" ] || { echo "::error::the release environment has no TAURI_SIGNING_PRIVATE_KEY"; exit 1; }
+          for f in packages/*; do npx --no-install tauri signer sign "$f" > /dev/null; done
+          ls packages
+      - name: Check the signatures as the apps do
+        run: |
+          sudo apt-get install -yq minisign > /dev/null
+          base64 -d updater.pub > key.pub
+          for sig in packages/*.sig; do
+            base64 -d "$sig" > sig
+            minisign -Vm "${sig%.sig}" -x sig -p key.pub
+          done
+      - name: Write the update manifest
+        run: |
+          cd packages
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+          entry() { jq -n --arg k "$1" --arg url "$base/$2" --rawfile s "$2.sig" '{($k): {signature: ($s | rtrimstr("\n")), url: $url}}'; }
+          case "$SYSTEM" in
+            windows) entry windows-x86_64 "OnceMsg_${VERSION}_x64-setup.exe" ;;
+            linux)
+              entry linux-x86_64-deb "OnceMsg_${VERSION}_amd64.deb"
+              entry linux-x86_64-appimage "OnceMsg_${VERSION}_amd64.AppImage" ;;
+          esac | jq -s --arg v "$VERSION" --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            '{version: $v, notes: "OnceMsg \($v)", pub_date: $d, platforms: add}' > ../manifest.json
+          cat ../manifest.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed
+          path: |
+            packages
+            manifest.json
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    environment: release
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: repo
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: signed
+      - name: Take the publishing scripts
+        env:
+          DEPLOY_KEY: ${{ secrets.ONCE_MSG_DEPLOY_KEY }}
+        run: |
+          (umask 077; printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/key")
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/repo/known_hosts"
+          git clone -q --depth 1 --single-branch -b main "git@github.com:$APP_REPO.git" app
+          rm "$RUNNER_TEMP/key"
+      - name: Upload the packages
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # Fails when the release already has them: a published package is never replaced.
+        run: gh release upload "v$VERSION" -R "$GITHUB_REPOSITORY" packages/*
+      - name: Offer them to the apps
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+        run: bash app/scripts/publish-update.sh "$VERSION" manifest.json

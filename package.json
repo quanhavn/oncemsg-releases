@@ -1,0 +1,6 @@
+{
+  "name": "oncemsg-releases",
+  "private": true,
+  "description": "The updater's signing tool, pinned with its checksums for .github/workflows/publish.yml",
+  "devDependencies": { "@tauri-apps/cli": "2.13.1" }
+}
